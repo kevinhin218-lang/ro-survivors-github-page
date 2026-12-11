@@ -1,13 +1,16 @@
+import {rememberTownChat,recentTownChat,nativeTownMessage} from "./standalone-town-chat-feed.js";
 import { MAX_CHAT_LENGTH, cleanText } from "./standalone-town-protocol.js";
+import { keepChatAboveKeyboard } from "./standalone-chat-keyboard.js";
 
 // Reuse the game's chat controller and existing DOM, including its tabs,
 // history, expression picker, keyboard focus and mobile collapse controls.
-export function createNativeTownChat({ lobby, createChat, getNetwork, name, formatEmote = value => `/e${value}` }) {
-  let disposed = false, composing = false, selected = null, lastIncoming = null, connected = false, mode = "general", chat;
+export function createNativeTownChat({ lobby, createChat, getNetwork, name, formatEmote = value => `/e${value}`, roomCommand = () => false }) {
+  let disposed = false, composing = false, selected = null, lastIncoming = null, connected = false, mode = "general", source = null, relayState = null, chat;
   const drafts = { general: "", whisper: "" };
   const prefix = playerName => `/w ${JSON.stringify(playerName)} `;
   chat = createChat({
     send(channel, draft) {
+      if (roomCommand(draft)) return true;
       if (draft.trim().startsWith("/")) {
         chat.input.value = draft;
         chat.system('無法辨識指令。密語請用 /w "玩家名稱" 訊息，或 /r 訊息。');
@@ -43,7 +46,7 @@ export function createNativeTownChat({ lobby, createChat, getNetwork, name, form
         if (ok && !disposed) lobby.showEmote(lobby.myId, value);
       }).catch(() => {});
     },
-    command(text) { return lobby.command(text); },
+    command(text) { return roomCommand(text) || lobby.command(text); },
     onFocus() { lobby.keys.clear(); lobby.movePath = null; },
     pick(peerId, playerName) { whisperTo(peerId, playerName); },
     channelChanged,
@@ -51,7 +54,7 @@ export function createNativeTownChat({ lobby, createChat, getNetwork, name, form
   });
   const { root, input, log, form } = chat;
   root.lang = "zh-Hant";
-  root.setAttribute("aria-label", "南門聊天室");
+  root.setAttribute("aria-label", "南門組隊聊天");
   input.maxLength = MAX_CHAT_LENGTH;
   input.setAttribute("aria-label", "聊天訊息");
   log.setAttribute("role", "log");
@@ -68,6 +71,7 @@ export function createNativeTownChat({ lobby, createChat, getNetwork, name, form
   input.addEventListener("compositionend", endComposition);
   input.addEventListener("input", edit);
   form.addEventListener("submit", submit, true);
+  const releaseKeyboard = keepChatAboveKeyboard({ root, input });
   function visibleRecipient() {
     return selected && input.value.startsWith(prefix(selected.name)) ? selected : null;
   }
@@ -99,7 +103,8 @@ export function createNativeTownChat({ lobby, createChat, getNetwork, name, form
       const result = await getNetwork().sendChat(draft, channel);
       if (disposed) return;
       if (result.ok) {
-        chat.push({ ch: result.channel, name, text: result.text, self: true });
+        const message={id:lobby.myId,name,text:result.text,messageId:result.messageId,self:true,source:result.source??source,origin:"town"};
+        rememberTownChat(message);chat.push(nativeTownMessage(message));
         lobby.bubble(lobby.myId, result.text);
         return;
       }
@@ -146,8 +151,16 @@ export function createNativeTownChat({ lobby, createChat, getNetwork, name, form
       chat.emoteBtn.disabled = !online;
       refreshPlaceholder();
     },
+    source(value){
+      source=value;const ids=new Set(chat.history.map(message=>message.messageId));
+      for(const message of recentTownChat(value))if(!ids.has(message.messageId))chat.push(nativeTownMessage(message));
+    },
+    relayStatus(value){
+      if(value===relayState)return;const previous=relayState;relayState=value;
+      if(previous==="online"&&value!=="online")chat.system("出團聊天暫時中斷，南門聊天仍可使用。");
+    },
     message(message) {
-      chat.push({ ch: "general", name: message.name, text: message.text, id: message.id, self: false });
+      if(rememberTownChat({...message,source:message.source??source}))chat.push(nativeTownMessage(message));
     },
     whisper(message) {
       lastIncoming = { id: message.id, name: message.name };
@@ -162,6 +175,7 @@ export function createNativeTownChat({ lobby, createChat, getNetwork, name, form
       input.removeEventListener("compositionend", endComposition);
       input.removeEventListener("input", edit);
       form.removeEventListener("submit", submit, true);
+      releaseKeyboard();
       root.removeAttribute("aria-label");
       chat.destroy();
     },
