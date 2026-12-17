@@ -40,9 +40,9 @@ async function checkRanking(table, rows) {
 
 // Drive the real damage ledger through the same native input as a third player.
 // Advance only the disposable arena clock between hits, never the browser's.
-function attack(war, target, epoch, hits) {
+function attack(war, target, epoch, hits, guild="other") {
   const {id} = war.arena.join(
-    {seat:"attacker", guild:"other", name:"遠征騎士團", emblem:5},
+    {seat:"attacker", guild, name:guild==="other"?"遠征騎士團":"攻城旅團", emblem:5},
     {name:"騎士", look:{job:"swordsman", gender:"m"}},
     {...freshBuild("swordsman"), skills:["magnum","sword_dance","shield_bash","endure"]},
     war.arena.start);
@@ -268,15 +268,40 @@ async function verifyHunter(page,screen){
   await page.locator("#guild-war-open").click();
   const dialog=page.locator("#guild-war");
   const load=dialog.locator("[data-war-import]");
-  await load.waitFor();
+  const rank=id=>dialog.locator('[data-t="'+id+'"] .rank').textContent();
+  const reset=dialog.locator("[data-war-reset]");
+  await reset.waitFor();
+  assert.ok(await load.isHidden(),"the character tree needs no manual import");
+  await dialog.getByText(/已套用角色天賦/).waitFor();
   assert.equal(await dialog.locator(".talent-trees .tree-col:visible").count(),3);
+  assert.equal(await rank("hunter.0.blitz_cd"),"3/3","open with the current specialization already applied");
+  assert.equal(await dialog.locator("[data-spec]").count(),0);
+  await screen(page,"hunter-initial");
+  await reset.click();
+  await dialog.getByText(/角色本身的配點不會改變/).waitFor();
+  await screen(page,"hunter-reset-confirm");
+  await dialog.locator(".npc-window").getByRole("button",{name:"取消"}).click();
+  assert.equal(await rank("hunter.0.blitz_cd"),"3/3");
+  await reset.click();
+  await dialog.locator(".npc-window button.primary").click();
+  assert.equal(await rank("hunter.0.blitz_cd"),"0/3");
+  assert.ok(await load.isVisible());
+  await screen(page,"hunter-reset");
+  await dialog.locator('[data-war-tab="skills"]').click();
+  await dialog.locator('[data-war-tab="talents"]').click();
+  assert.equal(await rank("hunter.0.blitz"),"0/1","tab changes must not undo a war reset");
+  await dialog.locator('[data-job="archer"]').click();
+  assert.equal(await rank("archer.0.owls_eye"),"5/5","reset only affects the active job");
+  await dialog.locator('[data-job="hunter"]').click();
+  assert.deepEqual(await page.evaluate(()=>window.__warFixture),current);
+  await dialog.locator("[data-war-spec-reset]").click();
+  await dialog.locator(".npc-window button.primary").click();
   await dialog.locator(".tree-col [data-spec='1']").click();
   await dialog.locator(".npc-window button.primary").click();
   await dialog.locator('[data-t="hunter.1.claymore"]').click();
   assert.equal(await dialog.locator('[data-t="hunter.1.claymore"] .rank').textContent(),"1/1");
   await load.click();
-  await dialog.getByText(/已帶入 31 點/).waitFor();
-  const rank=id=>dialog.locator('[data-t="'+id+'"] .rank').textContent();
+  await dialog.getByText(/已套用角色天賦/).waitFor();
   assert.equal(await rank("hunter.0.blitz"),"1/1");
   assert.equal(await rank("hunter.1.claymore"),"0/1");
   await dialog.locator("[data-war-spec-reset]").click();
@@ -365,6 +390,10 @@ async function verifyHunter(page,screen){
   await dialog.locator(".ro-title button").click();
   await dialog.waitFor({state:"detached"});
   await page.locator("#guild-war-open").click();
+  await dialog.locator('[data-war-tab="talents"]').click();
+  assert.equal(await rank("hunter.0.blitz_cd"),"3/3","fresh visits start with character talents instead of an old draft");
+  await reset.click();
+  await dialog.locator(".npc-window button.primary").click();
   await openRecords();
   await action(1,"載入");
   await action(1,"確認載入");
@@ -386,6 +415,7 @@ async function verifyHunter(page,screen){
     return mods.double_strafe.dmg>=.30&&mods.blitz_beat.cd>=.18;
   }),"Both trees modify the actual combat skills");
   await page.locator(".war-leave").click();
+  await page.evaluate(()=>{window.__warFixture.talents={};delete window.__warFixture.spec;});
   await page.locator("#guild-war-open").click({timeout:50000});
   await dialog.locator("#war-enter").waitFor();
   assert.match(await dialog.locator(".war-summary").innerText(),/卡片\s+0 \/ 8/);
@@ -417,11 +447,10 @@ async function verifyGuildPotion(a,b,war,screen){
     const tab=key=>dialog.locator('[data-war-tab="'+key+'"]').click();
     const potion=dialog.locator('.tk-tile[data-skill="advanced_slim_pitcher"]');
     await tab("skills");
-    assert.equal(await potion.count(),0);
+    assert.equal(await potion.count(),job==="alchemist"?1:0);
     if(job==="alchemist"){
-      assert.equal(await dialog.locator('[data-skill="potion_pitcher"]').count(),0);
+      assert.equal(await dialog.locator('[data-skill="potion_pitcher"]').count(),1);
       await tab("talents");
-      await dialog.locator("[data-war-import]").click();
       const node=dialog.locator('[data-t="advanced_slim_pitcher.mastery"]');
       assert.equal(await node.locator(".rank").textContent(),"1/5");
       await page.mouse.move(10,10);
@@ -590,6 +619,38 @@ async function verifyWarParty({a,b,alice,bob,guildDB,war,click,guild,screen}){
   assert.ok((x<56*CELL||x>84*CELL)&&(y<21*CELL||y>75*CELL&&y<77*CELL));
   assert.equal(Math.hypot(x-u,y-v),CELL);
   if(process.env.GUILD_SCREENSHOTS)await a.screenshot({path:process.env.GUILD_SCREENSHOTS+"/party-entered.png"});
+  // Break the metal while both players have leveling UI open. The same
+  // party must be able to enter the fresh battle without a page reload.
+  farmTo(war,5);
+  for(const p of [a,b])await p.locator("#picker:not(.hidden)").waitFor();
+  attack(war,0,0,Math.ceil(METAL_HP/3000),"challenger");
+  const restart=war.arena.status();
+  assert.equal(restart.epoch,1);
+  assert.equal(restart.holder,"challenger");
+  assert.equal(restart.level,1);
+  assert.equal(restart.metal,142000);
+  for(const p of [a,b]){
+    await p.locator("#guild-war[open] .war-bottom").getByText(/戰場已重開/).waitFor({timeout:50000});
+    assert.ok(await p.locator("#picker").isHidden());
+    await p.locator("#war-enter").filter({hasText:"組隊進場"}).waitFor();
+  }
+  await screen(a,"metal-restart");
+  await a.locator("#war-enter").click();
+  await b.locator("#war-enter").click();
+  for(const p of [a,b]){
+    await p.locator(".war-focus:disabled").filter({hasText:/無敵 \d+ 秒/}).waitFor({timeout:30000});
+    assert.deepEqual(await p.evaluate(()=>{
+      const g=window.__warGame();
+      return [g.level,g.zeny,g.chestsOpened,g.runItems.slots.size,g.enemies.some(e=>e.warId===0&&!e.dead)];
+    }),[1,0,0,0,false]);
+  }
+  if(process.env.GUILD_SCREENSHOTS)for(const p of [a,b]){
+    await p.mouse.move(10,10);
+    await p.screenshot({path:process.env.GUILD_SCREENSHOTS+"/metal-protected-"+(p===a?"desktop":"mobile")+".png"});
+  }
+  war.advance(30000);
+  for(const p of [a,b])await p.locator(".war-focus:enabled").filter({hasText:"鎖定金屬"}).waitFor();
+  console.log("Capture returned the party to preparation, reset growth and protected the new Emperium.");
   for(const p of [a,b]){
     await p.locator(".war-leave").click();
     await p.locator("#guild-war-open").waitFor({timeout:50000});
@@ -655,7 +716,7 @@ export async function verifyWar({a,b,alice,bob,guildDB,war,click,guild,screen}){
     const tables=dialog.locator(".war-ranking");
     const status=war.arena.status();
     await checkRanking(tables.nth(0),status.rows);
-    assert.equal(status.maxMetal,36000);
+    assert.equal(status.maxMetal,142000);
     assert.ok((await dialog.locator(".war-defense").innerText()).includes("/ "+METAL_HP));
     await checkRanking(tables.nth(1),status.previous.rows);
     assert.match(await dialog.innerText(),/整點時的守方另得 5 分/);
@@ -678,9 +739,8 @@ export async function verifyWar({a,b,alice,bob,guildDB,war,click,guild,screen}){
     const desktop=size==="desktop";
     const talent=desktop?"swordsman.0.tempered":"mage.0.inner_heat";
     const node=dialog.locator('[data-t="'+talent+'"]');
-    const load=dialog.locator("[data-war-import]");
-    assert.ok(await load.evaluate(el=>el.getBoundingClientRect().bottom<=el.closest("section").getBoundingClientRect().bottom+1));
-    await load.click();
+    const reset=dialog.locator("[data-war-reset]");
+    assert.ok(await reset.evaluate(el=>el.getBoundingClientRect().bottom<=el.closest("section").getBoundingClientRect().bottom+1));
     const columns=dialog.locator(".talent-trees .tree-col:visible");
     assert.equal(await columns.count(),desktop?3:1);
     const rank=()=>node.locator(".rank").textContent();
@@ -817,7 +877,7 @@ export async function verifyWar({a,b,alice,bob,guildDB,war,click,guild,screen}){
     // Narrow screens use the status button in place of the boss bar.
     const health=desktop ? await page.locator("#boss-bar").textContent()
       : await page.locator(".war-ranks").getAttribute("title");
-    assert.match(health,/華麗金屬.*\/ 36000/);
+    assert.match(health,/華麗金屬.*\/ 142000/);
     assert.deepEqual(details.slots,skills);
     assert.equal(await page.locator("#battle-controls [data-battle-control=speed]:visible").count(),0);
     assert.equal(await page.locator("#battle-controls [data-battle-control]").count(),3);
@@ -954,13 +1014,23 @@ export async function verifyWar({a,b,alice,bob,guildDB,war,click,guild,screen}){
     await page.locator("#guild-war .gh-victor").getByText("遠征騎士團").waitFor();
     await page.locator("#guild-war").getByRole("button",{name:"返回",exact:true}).click();
     await page.locator("#guild-war").getByRole("button",{name:"下一場"}).click();
+    if(page===a){
+      // This character has no personal talents. Its previous war-only Endure
+      // grant must be gone, with the other three manual skills left intact.
+      await page.locator('#guild-war [data-war-tab="skills"]').click();
+      assert.equal(await page.locator("#guild-war .tk-slot.fixed").count(),0);
+      assert.equal(await page.locator("#guild-war .tk-slot.on").count(),3);
+      await page.locator('#guild-war .tk-tiles [data-skill="endure"]').click();
+      await page.locator('#guild-war [data-war-tab="score"]').click();
+      await page.getByRole("button",{name:"返回準備"}).click();
+    }
     await page.locator("#guild-war .war-summary").waitFor();
     await checkSockets(page.locator("#guild-war"),[4146,4147]);
     await page.locator('[data-war-tab="skills"]').click();
     const selected=()=>page.locator('#guild-war [data-skill][aria-pressed="true"]');
-    assert.equal(await selected().count(),page===a?3:4);
+    assert.equal(await selected().count(),4);
     assert.equal(await page.locator("#guild-war .tk-slot.on").count(),4);
-    assert.equal(await page.locator("#guild-war .tk-slot.fixed").count(),page===a?1:0);
+    assert.equal(await page.locator("#guild-war .tk-slot.fixed").count(),0);
     assert.ok(await selected().first().isEnabled());
     await page.locator('[data-war-tab="cards"]').click();
     assert.equal(await page.locator('#guild-war [data-card][aria-pressed="true"]').count(),2);

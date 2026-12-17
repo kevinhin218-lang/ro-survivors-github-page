@@ -1,7 +1,7 @@
 import { warRanking } from "./standalone-guild-war-ranking.js";
 import { mountWarHistory } from "./standalone-guild-war-history.js";
 import {partyServerURL} from "./standalone-party-client.js";
-import {WAR_JOBS,WAR_CARDS,STANDARD,WAR_STAGE,WAR_MONSTERS,WAR_WEAPONS,WAR_PROTOCOL,PVP_RATIO,freshBuild,warBuild,warStats,
+import {WAR_JOBS,WAR_CARDS,STANDARD,WAR_STAGE,WAR_MONSTERS,WAR_WEAPONS,WAR_PROTOCOL,METAL_PROTECTION_MS,PVP_RATIO,freshBuild,warBuild,warStats,
   warAppearance,gearOptions,warSlots,warSkillSelection,equipWeapon,validWarTalents,guaranteedChests,chestLimit} from "./standalone-guild-war-rules.js";
 import {mountNativeWar} from "./standalone-guild-war-view.js";
 import {warLoadout,WAR_RECORD_SLOTS} from "./standalone-guild-war-loadout.js";
@@ -14,6 +14,7 @@ const labels={
   membership:"會籍已變更，請重新確認。",unavailable:"戰鬥服務暫時無法驗證會籍。",
   build:"請確認職業天賦、技能、裝備與插槽。", ended:"上一場已結束，請重新開啟公會戰。",
   switched:"本場已代表另一公會參戰。",replaced:"已在其他視窗出戰。",
+  restarted:"華麗金屬已被擊破，戰場已重開，請重新進場。",
   party:"隊伍或連線已變更，請全員確認隊伍後重新進場。",
   party_guild:"組隊進場須全員加入同一個公會，隊伍尚未進場。",
   party_cancelled:"隊友取消或未通過檢查，請全員重新按「組隊進場」。",
@@ -54,12 +55,35 @@ export function openGuildWar({profile,guild,member,native,current,emblem,ticket,
   get(".ro-title button").onclick=close;
   document.body.append(root);
   const memory=warLoadout(member,job,undefined,gender),saved=memory.read();
-  let build=saved?.build??freshBuild(job),page="talents",endpoint,round,arena,socket,renew,retry,timeout,disposed=false;
+  let build=saved?.build??freshBuild(job),page="talents",endpoint,round,arena,socket,renew,retry,timeout,entryEpoch,disposed=false;
   let locked=saved?.start!=null,connecting=false,retries=0,pendingStatus,validUntil=0,scene,returning=false;
   let treeJob=job,branch=build.spec??0,closeTalents,cards;
+  let characterTree;
   const selection=()=>warSkillSelection(job,build,gender);
   const readyPage=()=>locked||!selection().needsConfirmation?"summary":"talents";
   const remember=()=>memory.save(build,locked?round?.start:null);
+  const preview=()=>native.preview(profile,{...build,weaponId:WAR_WEAPONS[build.gear.weapon].id});
+  // Import once per unlocked visit, not on each tab render. Manual edits,
+  // resets and named presets then belong to this draft alone.
+  function applyCharacterTalents(){
+    if(locked)return;
+    if(!characterTree){
+      const spec=def.base&&[0,1,2].includes(current?.spec)?current.spec:null;
+      const original=current?.talents??{};
+      const talents=native.importTalents(preview(),original,spec);
+      const valid=validWarTalents(job,talents,spec,gender);
+      const skipped=!valid||Object.keys(original).some(id=>original[id]>0&&original[id]!==talents[id]);
+      characterTree={talents:valid?talents:{},spec:valid?spec:null,skipped};
+    }
+    build={...build,talents:{...characterTree.talents},spec:characterTree.spec};
+    build.skills=selection().chosen;
+    treeJob=job;branch=build.spec??0;
+  }
+  function matchesCharacterTree(){
+    return characterTree && characterTree.spec===build.spec &&
+      Object.keys(characterTree.talents).length===Object.keys(build.talents).length &&
+      Object.entries(characterTree.talents).every(([id,n])=>build.talents[id]===n);
+  }
   const selectedCount=slot=>build.cards.filter(id=>WAR_CARDS[id].slot===slot).length;
   function notify(copy){status.textContent=copy;}
   let records;
@@ -173,13 +197,13 @@ export function openGuildWar({profile,guild,member,native,current,emblem,ticket,
     }else if(page==="records"){
       renderRecords();
     }else{
-      content.append(text("p",`每小時一場。擊破華麗金屬的最後一擊記 1 次，金屬回滿，攻佔者改為防守。來自敵方玩家的傷害降至原本的 ${PVP_RATIO*100}%，同公會免傷。`),
+      content.append(text("p",`華麗金屬被擊破後，全員回戰前準備，最後一擊的公會改為防守。金屬重生時回滿血，全場共用 ${METAL_PROTECTION_MS/1000} 秒無敵時間。來自敵方玩家的傷害降至原本的 ${PVP_RATIO*100}%，同公會免傷。`),
         text("p",round?.holdPoints
           ? `👑 原城主開場已有 1 次攻佔。每次攻佔得 1 分，整點時的守方另得 ${round.holdPoints} 分。最高分獲勝，同分依序看原城主、擊殺數、先達成者。`
           : "👑 原城主開場已有 1 次攻佔。攻佔最多者獲勝，並列時原城主優先，其餘先比擊殺數，再比達成順序。"));
       if(round){
         content.append(text("h3","戰場 Lv."+round.level+"　保底 "+guaranteedChests(round.level)+" 箱，最多 "+chestLimit(round.level)+" 箱"),
-          text("p","全場共享經驗，個人打怪最多領先 5 級。每 5 級補足一次免費開箱，另可花 Zeny 提前開 2 箱。同場重進沿用已選的寶箱獎勵。"));
+          text("p","全場共享經驗，個人打怪最多領先 5 級。每 5 級補足一次免費開箱，另可花 Zeny 提前開 2 箱。每次攻佔後，戰場從 Lv.1 開始，寶箱和場內成長重算。"));
         const defense=text("h3",null,"war-defense");
         defense.append(text("span","本場防守　"+(round.rows.find(r=>r.id===round.holder)?.name??"尚無")),
           text("span","華麗金屬 "+Math.ceil(round.metal)+" / "+round.maxMetal));
@@ -210,7 +234,7 @@ export function openGuildWar({profile,guild,member,native,current,emblem,ticket,
   function renderTalents(){
     // The character tab supplies the translated instructions, reset controls
     // and responsive tree layout. Only this copy can change the war draft.
-    const hero=native.preview(profile,{...build,weaponId:WAR_WEAPONS[build.gear.weapon].id});
+    const hero=preview();
     const board=text("div",null,"talent-trees");
     const row=document.querySelector("#cp-tab-talents .cp-reset-row").cloneNode(true);
     const reset=row.querySelector("#cp-reset"),specReset=row.querySelector("#cp-spec-reset");
@@ -222,7 +246,10 @@ export function openGuildWar({profile,guild,member,native,current,emblem,ticket,
     function render(effect){
       panel.render(treeJob,branch,effect);
       const active=WAR_JOBS[treeJob]?treeJob:job;
-      notify(locked?"本場配置已鎖定。":native.jobName(active,gender)+"剩餘 "+native.trees.skillLeft(hero,active)+" 點");
+      const applied=matchesCharacterTree();
+      load.classList.toggle("hidden",!!applied||locked);
+      const prefix=applied?(characterTree.skipped?"已略過不符規則的配點 · ":"已套用角色天賦 · "):"";
+      notify(locked?"本場配置已鎖定。":prefix+native.jobName(active,gender)+"剩餘 "+native.trees.skillLeft(hero,active)+" 點");
     }
     function update(effect){
       build.talents=hero.talents;
@@ -245,22 +272,11 @@ export function openGuildWar({profile,guild,member,native,current,emblem,ticket,
       },
     });
     closeTalents=panel.close;
-    const load=button("帶入目前天賦",()=>{
-      panel.close();
-      const original=current?.talents??{};
-      const spec=def.base&&[0,1,2].includes(current?.spec)?current.spec:null;
-      const talents=native.importTalents(hero,original,spec);
-      if(!validWarTalents(job,talents,spec,gender))return notify("目前配點無法套用，請手動配點。");
-      const total=Object.values(talents).reduce((n,r)=>n+r,0);
-      if(!total&&spec===null)return notify("角色尚無可帶入的天賦，已保留本場配點。");
-      hero.talents=talents;
-      if(spec===null)delete hero.spec;
-      else hero.spec=spec;
-      treeJob=job;branch=spec??0;
-      update();
-      content.scrollTop=0;
-      const skipped=Object.keys(original).some(id=>original[id]>0&&original[id]!==talents[id]);
-      notify("已帶入 "+total+" 點"+(skipped?"，已略過其他專精或不符合城戰規則的配點。":"，可繼續調整。"));
+    const load=button("重新帶入角色天賦",()=>{
+      if(locked)return;
+      applyCharacterTalents();
+      remember();
+      step("talents");
     });
     load.dataset.warImport="";
     load.disabled=reset.disabled=specReset.disabled=locked;
@@ -268,12 +284,12 @@ export function openGuildWar({profile,guild,member,native,current,emblem,ticket,
     reset.onclick=()=>{
       const next=native.trees.resetTalents(hero,treeJob);
       if(Object.keys(next).length===Object.keys(hero.talents).length)return;
-      confirm(reset.textContent,"重置本場"+native.jobName(treeJob,gender)+"的天賦並取回點數？","重置",()=>{
+      confirm(reset.textContent,"重置公會戰的"+native.jobName(treeJob,gender)+"天賦並取回點數？角色本身的配點不會改變。","重置",()=>{
         hero.talents=next;
         update();
       });
     };
-    specReset.onclick=()=>confirm(specReset.textContent,"重置本場專精並取回二轉天賦點數？","重置",()=>{
+    specReset.onclick=()=>confirm(specReset.textContent,"重置公會戰專精並取回二轉天賦點數？角色本身的專精不會改變。","重置",()=>{
       const old=hero.spec;
       delete hero.spec;
       hero.talents=native.trees.resetTalents(hero,job);
@@ -477,7 +493,7 @@ export function openGuildWar({profile,guild,member,native,current,emblem,ticket,
     }));
     summary.append(renderSockets(slots));
     content.append(summary);
-    notify(locked&&round?"本場配置已鎖定，可直接重新進場。":"已載入上次配置，可直接進場。");
+    notify(locked?"本場配置已鎖定，可直接重新進場。":"出戰配置已就緒，可直接進場。");
     enterButton();
   }
   function renderCards(){
@@ -633,12 +649,13 @@ export function openGuildWar({profile,guild,member,native,current,emblem,ticket,
       if(!Number.isFinite(next.start)||!Array.isArray(next.rows))throw Error();
       const wasLocked=locked;
       if((round?.start??saved?.start)!==next.start)locked=false;
+      if(wasLocked&&!locked)applyCharacterTalents();
       round=next;
       validUntil=began+Math.min(5000,next.end-next.now-1000);
       if(records)return next;
       header();
       if(!connecting){
-        if(page==="score"||wasLocked!==locked)step(page);
+        if(page==="score"||wasLocked!==locked)step(page==="summary"?readyPage():page);
         else if(page==="summary"&&locked&&!(getParty()?.mids.length>1))notify("本場配置已鎖定，可直接重新進場。");
       }
       return next;
@@ -733,7 +750,7 @@ export function openGuildWar({profile,guild,member,native,current,emblem,ticket,
     connecting=true;
     tools.inert=nav.inert=content.inert=true;
     report(rejoin?"連線中斷，正在重新加入…":"正在確認公會資格…");
-    const start=round?.start;
+    const start=round?.start,wasLocked=locked;
     try{
       // A pass is single-use. Only request it on entry, in parallel with
       // status if that lookup is still running or needs refreshing.
@@ -742,6 +759,7 @@ export function openGuildWar({profile,guild,member,native,current,emblem,ticket,
       if(!rejoin&&JSON.stringify(party)!==JSON.stringify(getParty()))return fail(labels.party);
       if(!state || state.paused)return fail(status.textContent===labels.upgrade?labels.upgrade:"公會戰服務尚未開放或暫停中。");
       if(start!==undefined&&state.start!==start)return leave("finish",state.previous);
+      if(wasLocked&&!locked&&selection().needsConfirmation)return fail("新場次已套用角色天賦，請重新確認出戰技能。");
       if(!grouped&&!pass)return fail(labels.membership);
       const url=new URL(endpoint);
       url.protocol=url.protocol==="https:"?"wss:":"ws:";
@@ -749,7 +767,8 @@ export function openGuildWar({profile,guild,member,native,current,emblem,ticket,
       const ws=socket=new WebSocket(url);
       timeout=setTimeout(()=>{if(ws===socket)ws.close();},9000);
       const display={name:profile.name,look:warAppearance(job,profile.look,build.gear.weapon)};
-      const join=token=>ws.send(JSON.stringify({t:"join",v:WAR_PROTOCOL,start:round.start,token,profile:display,build,reconnect:rejoin}));
+      const join=token=>ws.send(JSON.stringify({t:"join",v:WAR_PROTOCOL,start:round.start,token,profile:display,build,
+        reconnect:rejoin,...rejoin?{epoch:entryEpoch}:{}}));
       ws.onopen=()=>grouped?ws.send(JSON.stringify({t:"party",v:WAR_PROTOCOL,start:round.start,party})):join(pass);
       ws.onmessage=async event=>{
         if(disposed||socket!==ws)return;
@@ -783,9 +802,14 @@ export function openGuildWar({profile,guild,member,native,current,emblem,ticket,
           return fail(packet.error==="locked"?"請換回本場原職業。":labels[packet.error]??"無法加入公會戰。");
         }
         if(packet.t==="result")return leave("finish",packet);
+        if(packet.t==="restart"){
+          round=packet;validUntil=0;entryEpoch=undefined;
+          const holder=packet.rows.find(row=>row.id===packet.holder)?.name;
+          return leave("restart",(holder?holder+" 攻佔城池。":"")+"戰場已重開，等級和寶箱已重算。");
+        }
         if(packet.t==="welcome"){
           clearTimeout(timeout);
-          connecting=false;retries=0;locked=true;
+          connecting=false;retries=0;locked=true;entryEpoch=packet.epoch;
           memory.save(build,packet.start);
           // Older v2 battle nodes omit the cosmetic layers in their welcome.
           if(!packet.profile.look.equip)packet.profile.look=display.look;
@@ -821,13 +845,18 @@ export function openGuildWar({profile,guild,member,native,current,emblem,ticket,
     if(defender)content.append(text("p",defender.name+" 守到整點，結算分數已含守城獎勵 "+defender.holdBonus+" 分。"));
     if(content.querySelector(".war-crown"))content.append(text("p","👑 原城主開場已計入 1 次攻佔，同分時優先獲勝。"));
     content.scrollTop=0;
-    tools.replaceChildren(historyButton(()=>finish(result)),button("下一場",()=>{locked=false;round=null;header();step(readyPage());void loadStatus();},true));
+    tools.replaceChildren(historyButton(()=>finish(result)),button("下一場",()=>{
+      locked=false;round=null;
+      applyCharacterTalents();
+      header();step(readyPage());void loadStatus();
+    },true));
   }
   root.addEventListener("close",()=>{
     if(!scene&&!root.open)dispose();
   });
   root.addEventListener("keydown",e=>e.stopPropagation());
   root.showModal();
+  applyCharacterTalents();
   void loadStatus();header();step(readyPage());
   return {close,get inBattle(){return !!scene;}};
 }
